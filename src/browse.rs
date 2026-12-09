@@ -13,6 +13,10 @@ const NTS_ENTRY: &str = "[NTS Radio]";
 const LOCAL_ENTRY: &str = "[local library]";
 const SHUFFLE_ENTRY: &str = "[shuffle all]";
 
+/// The library lives on an rclone mount, where every `stat` is a round trip.
+/// Bounded fan-out keeps the picker from serializing hundreds of them.
+const MAX_DIR_STAT_WORKERS: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
     Local(Vec<PathBuf>),
@@ -178,12 +182,39 @@ fn list_audio_files(path: &Path) -> Result<Vec<PathBuf>> {
 fn sort_dirs_by_added(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     // Directory mtimes update when entries are added. Using the direct mtime
     // avoids recursively walking every album/disc just to sort the parent.
-    let mut ranked: Vec<(SystemTime, PathBuf)> = dirs
-        .into_iter()
-        .map(|path| (modified(&path), path))
-        .collect();
+    let mut ranked: Vec<(SystemTime, PathBuf)> = dir_mtimes(&dirs).into_iter().zip(dirs).collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     ranked.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Each directory mtime is its own round trip on the rclone mount, so a slow
+/// link turns the artist list into a minute of serial `stat` calls. Fan them
+/// out in batches; the sort itself stays deterministic.
+fn dir_mtimes(dirs: &[PathBuf]) -> Vec<SystemTime> {
+    let workers = dirs.len().min(MAX_DIR_STAT_WORKERS);
+    if workers < 2 {
+        return dirs.iter().map(|path| modified(path)).collect();
+    }
+    let chunk = dirs.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = dirs
+            .chunks(chunk)
+            .map(|part| {
+                let len = part.len();
+                let handle =
+                    scope.spawn(move || part.iter().map(|path| modified(path)).collect::<Vec<_>>());
+                (len, handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|(len, handle)| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| vec![SystemTime::UNIX_EPOCH; len])
+            })
+            .collect()
+    })
 }
 
 fn modified(path: &Path) -> SystemTime {
@@ -296,6 +327,34 @@ mod tests {
         let inputs: Vec<PathBuf> = artist_inputs(&artist, albums);
         assert_eq!(inputs.last(), Some(&loose));
         assert_eq!(inputs.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sorts_many_directories_across_stat_workers() {
+        let base = crate::test_support::unique_base("browse-parallel");
+        let artist = base.join("Artist");
+        let count = MAX_DIR_STAT_WORKERS * 3 + 1;
+        for index in 0..count {
+            let path = artist.join(format!("album-{index:02}"));
+            std::fs::create_dir_all(&path).unwrap();
+            set_mtime(&path, 1_000 + index as i64);
+        }
+
+        let names: Vec<String> = list_dirs(&artist)
+            .unwrap()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let expected: Vec<String> = (0..count)
+            .rev()
+            .map(|index| format!("album-{index:02}"))
+            .collect();
+        assert_eq!(names, expected);
+
+        // A failed stat keeps the entry at the end instead of dropping it.
+        assert_eq!(modified(&artist.join("missing")), SystemTime::UNIX_EPOCH);
 
         let _ = std::fs::remove_dir_all(&base);
     }
